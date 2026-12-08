@@ -12,13 +12,25 @@ const RESET_REQ_LIMIT = 3;
 const RESET_REQ_WINDOW_SECONDS = 60 * 60;
 const CONTACT_INTERVAL_SECONDS = 5 * 60;
 
+// Demo analytics: append-only visits/views; daily membership snapshots are upserted.
+const ANALYTICS = {
+  TZ: "Asia/Tokyo",
+  START_PROP: "NEWS_ANALYTICS_STARTED_ON",
+  VISITS: "AnalyticsVisits",
+  VIEWS: "AnalyticsViews",
+  MEMBERS: "AnalyticsMembers",
+  VISIT_HEADERS: ["date", "userKey"],
+  VIEW_HEADERS: ["eventId", "occurredAt", "date", "userKey", "postId", "title", "tagsJson", "publishedDate"],
+  MEMBER_HEADERS: ["date", "eligibleMembers", "registeredMembers", "capturedAt"],
+};
+
 function doGet(e) {
   try {
     const action = (e && e.parameter && e.parameter.action) || "listPosts";
     const token = getTokenFromGet(e);
 
     if (action === "ping") {
-      return outputJson({ ok: true });
+      return outputJson({ ok: true, thumbnailEditing: 1 });
     }
 
     if (action === "listPosts") {
@@ -29,6 +41,11 @@ function doGet(e) {
     if (action === "listAllPosts") {
       requireAdmin(token);
       return outputJson({ ok: true, posts: getPosts(true) });
+    }
+
+    if (action === "analyticsReport") {
+      requireAdmin(token);
+      return outputJson({ ok: true, report: getAnalyticsReport(e.parameter || {}) });
     }
 
     if (action === "listEvents") {
@@ -58,6 +75,11 @@ function doPost(e) {
     const action = body.action || "";
     const token = getTokenFromPost(body);
 
+    if (String(action).indexOf("collection") === 0) {
+      if (typeof eventCollectionApi !== "function") throw fail("DEMO GASにEventCollection.gsを追加してください。", "COLLECTION_NOT_CONFIGURED");
+      return outputJson(eventCollectionApi(body));
+    }
+
     if (action === "savePost") {
       requireAdmin(token);
       return outputJson({ ok: true, post: savePost(body.post || {}) });
@@ -65,12 +87,18 @@ function doPost(e) {
 
     if (action === "recordPostView") {
       const user = requireAuth(token);
-      const stats = recordPostView(body.id || "", user.id || "");
+      const stats = recordPostView(body.id || "", user, body.eventId || "");
       return outputJson({
         ok: true,
         totalViews: Number(stats.totalViews || 0),
         uniqueViewCount: Number(stats.uniqueViewCount || 0)
       });
+    }
+
+    if (action === "recordDailyVisit") {
+      const user = requireAuth(token);
+      recordAnalyticsVisit(user);
+      return outputJson({ ok: true, date: analyticsToday_() });
     }
 
     if (action === "deletePost") {
@@ -208,6 +236,8 @@ if (action === "listPushSubscriptionsForServer") {
 
     if (action === "register") {
       const result = registerUser(body.user || {});
+      // Analytics must not turn a completed registration into a failed response.
+      try { snapshotAnalyticsMembers(); } catch (err) { console.error(err); }
       return outputJson({ ok: true, user: result });
     }
 
@@ -314,6 +344,7 @@ if (action === "listPushSubscriptionsForServer") {
       "ctaText",
       "ctaUrl",
       "imageUrls",
+      "thumbnailJson",
       "video",
       "status",
       "publishedAt",
@@ -344,6 +375,7 @@ if (action === "listPushSubscriptionsForServer") {
     "ctaText",
     "ctaUrl",
     "imageUrls",
+    "thumbnailJson",
     "video",
     "status",
     "publishedAt",
@@ -357,8 +389,9 @@ if (action === "listPushSubscriptionsForServer") {
   const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
   required.forEach(col => {
     if (headers.indexOf(col) === -1) {
-      sheet.insertColumnAfter(sheet.getLastColumn());
-      sheet.getRange(1, sheet.getLastColumn()).setValue(col);
+      const nextColumn = sheet.getLastColumn() + 1;
+      sheet.insertColumnAfter(nextColumn - 1);
+      sheet.getRange(1, nextColumn).setValue(col);
       headers.push(col);
     }
   });
@@ -533,12 +566,13 @@ if (action === "listPushSubscriptionsForServer") {
   }
 
   function ensureUsersColumns(sheet) {
-  const required = ["id", "email", "password", "name", "role", "status", "updatedAt", "salt", "resetToken", "resetExpiry", "nickname", "iconUrl", "hobby", "interests", "points", "lastPointDate"];
+  const required = ["id", "email", "password", "name", "role", "status", "updatedAt", "salt", "resetToken", "resetExpiry", "nickname", "iconUrl", "hobby", "interests", "points", "lastPointDate", "analyticsExcluded"];
   const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
   required.forEach(col => {
     if (headers.indexOf(col) === -1) {
-      sheet.insertColumnAfter(sheet.getLastColumn());
-      sheet.getRange(1, sheet.getLastColumn()).setValue(col);
+      const nextColumn = sheet.getLastColumn() + 1;
+      sheet.insertColumnAfter(nextColumn - 1);
+      sheet.getRange(1, nextColumn).setValue(col);
       headers.push(col);
     }
   });
@@ -957,6 +991,7 @@ function savePost(post) {
   } else {
     existing = rowToObj(headers, values[existingRowIndex]);
     previousStatus = normalizeStatus(existing.status, "public");
+    if (post.thumbnail === undefined) normalized.thumbnailJson = existing.thumbnailJson || "";
 
     if (!normalized.date) normalized.date = normalizeDateCell(existing.date);
 
@@ -1082,12 +1117,15 @@ function saveEvent(event, actingUser) {
   return normalizeEventRow(normalized);
 }
 
-function recordPostView(postId, userId) {
+function recordPostView(postId, user, eventId) {
   const id = String(postId || "").trim();
-  const viewerId = String(userId || "").trim();
+  const viewerId = String(user && user.id || "").trim();
   if (!id) throw fail("id is required", "BAD_REQUEST");
   if (!viewerId) throw fail("userId is required", "BAD_REQUEST");
 
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
   const sheet = getSheet();
   const values = sheet.getDataRange().getValues();
   if (values.length < 2) throw fail("Post not found", "BAD_REQUEST");
@@ -1105,11 +1143,31 @@ function recordPostView(postId, userId) {
   if (rowIndex < 0) throw fail("Post not found", "BAD_REQUEST");
 
   const row = values[rowIndex];
+  const post = rowToObj(headers, row);
+  // Only published article details count. Editor previews never call this API.
+  if (normalizeStatus(post.status, "public") !== "public") throw fail("Post is not public", "FORBIDDEN");
+  const requestId = String(eventId || Utilities.getUuid()).slice(0, 150);
+  const eventsSheet = ensureAnalyticsSheet_(ANALYTICS.VIEWS, ANALYTICS.VIEW_HEADERS);
+  const eventRows = eventsSheet.getDataRange().getValues();
+  const duplicate = eventRows.slice(1).some(r => String(r[0]) === requestId);
+  if (duplicate) {
+    return { totalViews: parseMetricCell(row[totalViewsCol]), uniqueViewCount: parseMetricCell(row[uniqueViewCountCol]) };
+  }
   const totalViews = parseMetricCell(row[totalViewsCol]) + 1;
   const viewerIds = parseViewerUserIds(row[viewerUserIdsJsonCol]);
-  if (viewerIds.indexOf(viewerId) === -1) viewerIds.push(viewerId);
-  const uniqueViewCount = viewerIds.length;
+  const existingUniqueCount = Math.max(parseMetricCell(row[uniqueViewCountCol]), viewerIds.length);
+  const isNewViewer = viewerIds.indexOf(viewerId) === -1;
+  if (isNewViewer) viewerIds.push(viewerId);
+  // Keep the legacy unique counter even if the old viewer list is incomplete.
+  const uniqueViewCount = existingUniqueCount + (isNewViewer ? 1 : 0);
 
+  if (!analyticsExcluded_(user)) {
+    const now = new Date();
+    const day = analyticsToday_();
+    const key = analyticsUserKey_(viewerId);
+    recordAnalyticsVisitLocked_(user, day);
+    eventsSheet.appendRow([requestId, now.toISOString(), day, key, id, String(post.title || ""), JSON.stringify(analyticsTags_(post.tags)), analyticsPublishedDate_(post)]);
+  }
   sheet.getRange(rowIndex + 1, totalViewsCol + 1).setNumberFormat("0").setValue(totalViews);
   sheet.getRange(rowIndex + 1, uniqueViewCountCol + 1).setNumberFormat("0").setValue(uniqueViewCount);
   sheet.getRange(rowIndex + 1, viewerUserIdsJsonCol + 1).setNumberFormat("@").setValue(JSON.stringify(viewerIds));
@@ -1118,6 +1176,9 @@ function recordPostView(postId, userId) {
     totalViews: totalViews,
     uniqueViewCount: uniqueViewCount
   };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function parseViewerUserIds(value) {
@@ -1222,6 +1283,7 @@ function normalizePostRow(row, options) {
     ctaText: row.ctaText || "",
     ctaUrl: row.ctaUrl || "",
     imageUrls: splitField(row.imageUrls || row.images),
+    thumbnail: parsePostThumbnail(row.thumbnailJson),
     video: row.video || "",
     status: status,
     publishedAt: normalizeDateTimeCell(row.publishedAt),
@@ -1236,6 +1298,25 @@ function normalizePostRow(row, options) {
     normalized.viewerUserIdsJson = String(row.viewerUserIdsJson || "[]");
   }
   return normalized;
+}
+
+function normalizePostThumbnail(value) {
+  const src = value && typeof value === "object" ? value : {};
+  const number = (input, min, max, fallback) => {
+    if (input === "" || input == null || !Number.isFinite(Number(input))) return fallback;
+    return Math.round(Math.min(max, Math.max(min, Number(input))) * 10000) / 10000;
+  };
+  return {
+    url: String(src.url || "").trim().slice(0, 2048),
+    fit: src.fit === "contain" ? "contain" : "cover",
+    x: number(src.x, 0, 100, 50), y: number(src.y, 0, 100, 50),
+    zoom: number(src.zoom, 1, 3, 1)
+  };
+}
+
+function parsePostThumbnail(value) {
+  try { return normalizePostThumbnail(JSON.parse(String(value || "{}"))); }
+  catch (_) { return normalizePostThumbnail(null); }
 }
 
 function normalizeIncomingPost(post) {
@@ -1273,6 +1354,7 @@ function normalizeIncomingPost(post) {
     ctaText: String(post.ctaText || "").trim(),
     ctaUrl: String(post.ctaUrl || "").trim(),
     imageUrls: Array.isArray(post.imageUrls) ? post.imageUrls : (Array.isArray(post.images) ? post.images : []),
+    thumbnailJson: JSON.stringify(normalizePostThumbnail(post.thumbnail)),
     video: String(post.video || "").trim(),
     status: status,
     publishedAt: String(post.publishedAt || "").trim(),
@@ -1505,6 +1587,7 @@ function findUserById(userId) {
         iconUrl: obj.iconUrl || "",
         hobby: obj.hobby || "",
         interests: obj.interests || "",
+        analyticsExcluded: obj.analyticsExcluded || "",
         points: Number(obj.points || 0)
       };
     }
@@ -2513,7 +2596,32 @@ function getDefaultGachaFigureMaster_() {
     {"figureId": "219", "seriesId": "S2", "displayNo": "No.19", "sortOrder": 1900, "figureName": "よっしー&けんさん", "rarity": "R", "concept": "まちぼうけ", "image": "images/第2弾/まちぼうけ_よっしー&けんさん_R.png", "dropRate": 18, "exchangeCost": 20, "isEx": false, "isDrawTarget": true, "isActive": true},
     {"figureId": "220", "seriesId": "S2", "displayNo": "No.20", "sortOrder": 2000, "figureName": "チーム3", "rarity": "SR", "concept": "みんなどこにいたの？", "image": "images/第2弾/みんなどこにいたの？_チーム3_SR.png", "dropRate": 10, "exchangeCost": 30, "isEx": false, "isDrawTarget": true, "isActive": true},
     {"figureId": "221", "seriesId": "S2", "displayNo": "No.21", "sortOrder": 2100, "figureName": "チーム2", "rarity": "SR", "concept": "余裕をもって", "image": "images/第2弾/余裕をもって_チーム2_SR.png", "dropRate": 10, "exchangeCost": 30, "isEx": false, "isDrawTarget": true, "isActive": true},
-    {"figureId": "222", "seriesId": "S2", "displayNo": "No.22", "sortOrder": 2200, "figureName": "チーム1", "rarity": "SR", "concept": "優勝打ち上げへ", "image": "images/第2弾/優勝打ち上げへ_チーム1_SR.png", "dropRate": 10, "exchangeCost": 30, "isEx": false, "isDrawTarget": true, "isActive": true}
+    {"figureId": "223", "seriesId": "S2", "displayNo": "EX-02", "sortOrder": 10000, "figureName": "みんなでBBQ🍖", "rarity": "EX", "concept": "ポイント交換限定", "image": "images/第2弾_EX.png", "dropRate": 0, "exchangeCost": 50, "isEx": true, "isDrawTarget": false, "isActive": true},
+    {"figureId": "301", "seriesId": "S3", "displayNo": "No.1", "sortOrder": 100, "figureName": "おかっち", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_おかっち.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "302", "seriesId": "S3", "displayNo": "No.2", "sortOrder": 200, "figureName": "かずま", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_かずま.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "303", "seriesId": "S3", "displayNo": "No.3", "sortOrder": 300, "figureName": "ぐっちょん", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_ぐっちょん.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "304", "seriesId": "S3", "displayNo": "No.4", "sortOrder": 400, "figureName": "けんさん", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_けんさん.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "305", "seriesId": "S3", "displayNo": "No.5", "sortOrder": 500, "figureName": "しゅう", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_しゅう.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "306", "seriesId": "S3", "displayNo": "No.6", "sortOrder": 600, "figureName": "じんさん", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_じんさん.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "307", "seriesId": "S3", "displayNo": "No.7", "sortOrder": 700, "figureName": "たかちゃん", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_たかちゃん.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "308", "seriesId": "S3", "displayNo": "No.8", "sortOrder": 800, "figureName": "だいちさん", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_だいちさん.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "309", "seriesId": "S3", "displayNo": "No.9", "sortOrder": 900, "figureName": "だいちゃん", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_だいちゃん.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "310", "seriesId": "S3", "displayNo": "No.10", "sortOrder": 1000, "figureName": "とっとくん", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_とっとくん.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "311", "seriesId": "S3", "displayNo": "No.11", "sortOrder": 1100, "figureName": "ゆかちゃん", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_ゆかちゃん.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "312", "seriesId": "S3", "displayNo": "No.12", "sortOrder": 1200, "figureName": "よっしー", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_よっしー.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "313", "seriesId": "S3", "displayNo": "No.13", "sortOrder": 1300, "figureName": "東さん", "rarity": "N", "concept": "妖怪", "image": "images/第3弾/妖怪_N_東さん.jpg", "dropRate": 40, "exchangeCost": 10, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "314", "seriesId": "S3", "displayNo": "No.14", "sortOrder": 1400, "figureName": "おかっち・よし", "rarity": "R", "concept": "妖怪", "image": "images/第3弾/妖怪_N_おかっち・よし.jpg", "dropRate": 18, "exchangeCost": 20, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "315", "seriesId": "S3", "displayNo": "No.15", "sortOrder": 1500, "figureName": "かずま・トット", "rarity": "R", "concept": "妖怪", "image": "images/第3弾/妖怪_N_かずま・トット.jpg", "dropRate": 18, "exchangeCost": 20, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "316", "seriesId": "S3", "displayNo": "No.16", "sortOrder": 1600, "figureName": "じん・だいち", "rarity": "R", "concept": "妖怪", "image": "images/第3弾/妖怪_N_じん・だいち.jpg", "dropRate": 18, "exchangeCost": 20, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "317", "seriesId": "S3", "displayNo": "No.17", "sortOrder": 1700, "figureName": "たか・大ちゃん", "rarity": "R", "concept": "妖怪", "image": "images/第3弾/妖怪_N_たか・大ちゃん.jpg", "dropRate": 18, "exchangeCost": 20, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "318", "seriesId": "S3", "displayNo": "No.18", "sortOrder": 1800, "figureName": "ゆか・ケン", "rarity": "R", "concept": "妖怪", "image": "images/第3弾/妖怪_N_ゆか・ケン.jpg", "dropRate": 18, "exchangeCost": 20, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "319", "seriesId": "S3", "displayNo": "No.19", "sortOrder": 1900, "figureName": "東・しゅう・谷口", "rarity": "R", "concept": "妖怪", "image": "images/第3弾/妖怪_N_東・しゅう・谷口.jpg", "dropRate": 18, "exchangeCost": 20, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "320", "seriesId": "S3", "displayNo": "No.20", "sortOrder": 2000, "figureName": "おかっち・よっし・じん・だいち", "rarity": "SR", "concept": "怪異バスターズ", "image": "images/第3弾/妖怪_N_おかっち・よっし・じん・だいち.png", "dropRate": 10, "exchangeCost": 30, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "321", "seriesId": "S3", "displayNo": "No.21", "sortOrder": 2100, "figureName": "たか・大ちゃん・東・しゅう", "rarity": "SR", "concept": "ヨーイドン", "image": "images/第3弾/妖怪_N_たか・大ちゃん・東・しゅう.png", "dropRate": 10, "exchangeCost": 30, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "322", "seriesId": "S3", "displayNo": "No.22", "sortOrder": 2200, "figureName": "ゆか・ケン・かずま・トット", "rarity": "SR", "concept": "AYAKASHIC", "image": "images/第3弾/妖怪_N_ゆか・ケン・かずま・トット.png", "dropRate": 10, "exchangeCost": 30, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "323", "seriesId": "S3", "displayNo": "No.23", "sortOrder": 2300, "figureName": "谷口参加", "rarity": "SR", "concept": "チョウボー", "image": "images/第3弾/妖怪_N_谷口参加.png", "dropRate": 10, "exchangeCost": 30, "isEx": false, "isDrawTarget": true, "isActive": true},
+    {"figureId": "324", "seriesId": "S3", "displayNo": "EX-03", "sortOrder": 10001, "figureName": "温泉", "rarity": "EX", "concept": "ポイント交換限定", "image": "images/第3弾/妖怪_N_温泉.png", "dropRate": 0, "exchangeCost": 50, "isEx": true, "isDrawTarget": false, "isActive": true},
+    {"figureId": "325", "seriesId": "S3", "displayNo": "EX-03", "sortOrder": 10002, "figureName": "大宴会", "rarity": "EX", "concept": "ポイント交換限定", "image": "images/第3弾/妖怪_N_大宴会.png", "dropRate": 0, "exchangeCost": 50, "isEx": true, "isDrawTarget": false, "isActive": true}
   ];
 }
 
@@ -4343,4 +4451,270 @@ function validateExchangeAllocation_(master, points, requested) {
   });
   if (total !== cost) throw fail('交換ptの合計が一致しません。', 'INVALID_POINT_ALLOCATION');
   return allocation;
+}
+
+// Run once in the DEMO Apps Script project, then redeploy its web app.
+function setupNewsAnalytics() {
+  snapshotAnalyticsMembers();
+  ensureAnalyticsSheet_(ANALYTICS.VISITS, ANALYTICS.VISIT_HEADERS);
+  ensureAnalyticsSheet_(ANALYTICS.VIEWS, ANALYTICS.VIEW_HEADERS);
+  const exists = ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === "snapshotAnalyticsMembers");
+  if (!exists) {
+    ScriptApp.newTrigger("snapshotAnalyticsMembers").timeBased()
+      .atHour(23).nearMinute(30).everyDays(1).inTimezone(ANALYTICS.TZ).create();
+  }
+  return { startedOn: PropertiesService.getScriptProperties().getProperty(ANALYTICS.START_PROP), timezone: ANALYTICS.TZ };
+}
+
+function analyticsToday_() {
+  return Utilities.formatDate(new Date(), ANALYTICS.TZ, "yyyy-MM-dd");
+}
+
+function ensureAnalyticsSheet_(name, headers) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(name);
+  if (!sheet) sheet = ss.insertSheet(name);
+  if (!sheet.getLastRow()) {
+    // Store ISO dates as text regardless of spreadsheet locale/timezone.
+    sheet.getRange(1, 1, sheet.getMaxRows(), headers.length).setNumberFormat("@");
+    sheet.appendRow(headers);
+    sheet.setFrozenRows(1);
+  } else {
+    // Append new schema fields without rewriting any existing history rows.
+    const existingHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+    headers.forEach((header, index) => {
+      if (index >= existingHeaders.length) sheet.getRange(1, index + 1).setNumberFormat("@").setValue(header);
+    });
+  }
+  const props = PropertiesService.getScriptProperties();
+  if (!props.getProperty(ANALYTICS.START_PROP)) props.setProperty(ANALYTICS.START_PROP, analyticsToday_());
+  return sheet;
+}
+
+function analyticsRows_(name, headers) {
+  return ensureAnalyticsSheet_(name, headers).getDataRange().getValues().slice(1);
+}
+
+function analyticsExcluded_(user) {
+  return /^(true|1|yes)$/i.test(String(user && user.analyticsExcluded || "").trim());
+}
+
+function analyticsUserKey_(id) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature("analytics:" + id, getAuthSecret())).replace(/=+$/, "");
+}
+
+function analyticsDateCell_(value) {
+  return value instanceof Date ? Utilities.formatDate(value, ANALYTICS.TZ, "yyyy-MM-dd") : String(value || "").slice(0, 10);
+}
+
+function analyticsTags_(value) {
+  if (Array.isArray(value)) return value.map(String).map(t => t.trim()).filter(Boolean);
+  const raw = String(value || "").trim();
+  try { const parsed = JSON.parse(raw); if (Array.isArray(parsed)) return analyticsTags_(parsed); } catch (_) {}
+  return raw.split(/[,、\n]/).map(t => t.trim()).filter(Boolean);
+}
+
+function analyticsMemberCounts_() {
+  const values = getUsersSheet().getDataRange().getValues();
+  const headers = values[0];
+  const seen = new Set();
+  let eligible = 0;
+  values.slice(1).forEach(row => {
+    const user = rowToObj(headers, row);
+    const id = String(user.id || "");
+    if (!id || seen.has(id) || analyticsExcluded_(user)) return;
+    seen.add(id);
+    if (String(user.status || "").toLowerCase() === "active") eligible++;
+  });
+  return { eligible: eligible, registered: seen.size };
+}
+
+function snapshotAnalyticsMembersLocked_(day) {
+  const sheet = ensureAnalyticsSheet_(ANALYTICS.MEMBERS, ANALYTICS.MEMBER_HEADERS);
+  const counts = analyticsMemberCounts_();
+  const rows = sheet.getDataRange().getValues();
+  const index = rows.findIndex((row, i) => i > 0 && analyticsDateCell_(row[0]) === day);
+  const data = [day, counts.eligible, counts.registered, new Date().toISOString()];
+  if (index < 0) sheet.appendRow(data);
+  else sheet.getRange(index + 1, 1, 1, data.length).setValues([data]);
+  return counts;
+}
+
+function snapshotAnalyticsMembers() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try { return snapshotAnalyticsMembersLocked_(analyticsToday_()); }
+  finally { lock.releaseLock(); }
+}
+
+function recordAnalyticsVisitLocked_(user, day) {
+  snapshotAnalyticsMembersLocked_(day);
+  if (analyticsExcluded_(user)) return;
+  const sheet = ensureAnalyticsSheet_(ANALYTICS.VISITS, ANALYTICS.VISIT_HEADERS);
+  const key = analyticsUserKey_(user.id);
+  const found = sheet.getDataRange().getValues().slice(1)
+    .some(row => analyticsDateCell_(row[0]) === day && String(row[1]) === key);
+  if (!found) sheet.appendRow([day, key]);
+}
+
+function recordAnalyticsVisit(user) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try { recordAnalyticsVisitLocked_(user, analyticsToday_()); }
+  finally { lock.releaseLock(); }
+}
+
+function analyticsValidDate_(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ""))) return false;
+  const date = new Date(value + "T00:00:00Z");
+  return !isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function analyticsPublishedDate_(post) {
+  for (const value of [post.publishedAt, post.date]) {
+    if (value === null || value === undefined || value === "") continue;
+    if (Object.prototype.toString.call(value) === "[object Date]" && !isNaN(value.getTime())) {
+      return Utilities.formatDate(value, ANALYTICS.TZ, "yyyy-MM-dd");
+    }
+    const text = String(value).trim();
+    // Offset-bearing timestamps are normalized to Japan time before taking the date.
+    if (/[T ]\d{2}:\d{2}.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+      const date = new Date(text);
+      if (!isNaN(date.getTime())) return Utilities.formatDate(date, ANALYTICS.TZ, "yyyy-MM-dd");
+    }
+    const match = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:$|[T ])/.exec(text);
+    if (match) {
+      const date = match[1] + "-" + match[2].padStart(2, "0") + "-" + match[3].padStart(2, "0");
+      if (analyticsValidDate_(date)) return date;
+    }
+  }
+  return "";
+}
+
+function analyticsNextDay_(value, offset) {
+  const date = new Date(value + "T00:00:00Z");
+  date.setUTCDate(date.getUTCDate() + offset);
+  return date.toISOString().slice(0, 10);
+}
+
+function analyticsBucket_(day, granularity) {
+  if (granularity === "month") return day.slice(0, 7);
+  if (granularity === "week") {
+    const weekday = new Date(day + "T00:00:00Z").getUTCDay();
+    return analyticsNextDay_(day, -(weekday + 6) % 7);
+  }
+  return day;
+}
+
+function getAnalyticsReport(params) {
+  const today = analyticsToday_();
+  const requestedStart = String(params.start || analyticsNextDay_(today, -27));
+  const requestedEnd = String(params.end || today);
+  if (!analyticsValidDate_(requestedStart) || !analyticsValidDate_(requestedEnd) || requestedStart > requestedEnd) {
+    throw fail("日付の指定を確認してください。", "BAD_REQUEST");
+  }
+  const granularity = String(params.granularity || "day");
+  if (["day", "week", "month"].indexOf(granularity) < 0) throw fail("集計単位が不正です。", "BAD_REQUEST");
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  let visits, views, members, counts, postRows = [];
+  try {
+    counts = snapshotAnalyticsMembersLocked_(today);
+    visits = analyticsRows_(ANALYTICS.VISITS, ANALYTICS.VISIT_HEADERS);
+    views = analyticsRows_(ANALYTICS.VIEWS, ANALYTICS.VIEW_HEADERS);
+    members = analyticsRows_(ANALYTICS.MEMBERS, ANALYTICS.MEMBER_HEADERS);
+    const postsSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAME);
+    if (postsSheet && postsSheet.getLastRow() > 1) postRows = postsSheet.getDataRange().getValues();
+  } finally { lock.releaseLock(); }
+  const startedOn = PropertiesService.getScriptProperties().getProperty(ANALYTICS.START_PROP);
+  const start = requestedStart < startedOn ? startedOn : requestedStart;
+  const end = requestedEnd > today ? today : requestedEnd;
+  const postFilter = String(params.postId || "");
+  const tagFilter = String(params.tag || "");
+  const catalog = new Map();
+  const tagOptions = new Set();
+  if (postRows.length > 1) {
+    postRows.slice(1).forEach(row => {
+      const post = rowToObj(postRows[0], row);
+      if (!post.id) return;
+      const totalViews = parseMetricCell(post.totalViews);
+      const uniqueViewCount = parseMetricCell(post.uniqueViewCount);
+      // Include previously published/private articles with legacy counts as well.
+      if (normalizeStatus(post.status, "public") !== "public" && !totalViews && !uniqueViewCount && !post.publishedAt) return;
+      const tags = analyticsTags_(post.tags);
+      tags.forEach(t => tagOptions.add(t));
+      catalog.set(String(post.id), { id: String(post.id), title: String(post.title || ""), tags: tags, publishedDate: analyticsPublishedDate_(post), totalViews: totalViews, uniqueViewCount: uniqueViewCount });
+    });
+  }
+  views.forEach(row => {
+    const tags = analyticsTags_(row[6]);
+    tags.forEach(t => tagOptions.add(t));
+    const id = String(row[4]);
+    if (!catalog.has(id)) catalog.set(id, { id: id, title: String(row[5] || "（削除済み記事）"), tags: tags, publishedDate: analyticsPublishedDate_({ date: row[7] }), totalViews: null, uniqueViewCount: null });
+    else if (!catalog.get(id).publishedDate && row[7]) catalog.get(id).publishedDate = analyticsPublishedDate_({ date: row[7] });
+  });
+  const days = new Map();
+  for (let day = start; day <= end; day = analyticsNextDay_(day, 1)) {
+    days.set(day, { date: day, users: new Set(), readers: new Set(), views: 0, eligibleMembers: null, registeredMembers: null });
+  }
+  members.forEach(row => {
+    const day = days.get(analyticsDateCell_(row[0]));
+    if (day) { day.eligibleMembers = Number(row[1]); day.registeredMembers = Number(row[2]); }
+  });
+  const allUsers = new Set();
+  const allReaders = new Set();
+  visits.forEach(row => {
+    const day = days.get(analyticsDateCell_(row[0]));
+    if (day) { day.users.add(String(row[1])); allUsers.add(String(row[1])); }
+  });
+  const ranking = new Map();
+  catalog.forEach(post => {
+    if ((!postFilter || post.id === postFilter) && (!tagFilter || post.tags.indexOf(tagFilter) >= 0)) {
+      ranking.set(post.id, { id: post.id, title: post.title, publishedDate: post.publishedDate, totalViews: post.totalViews, uniqueViewCount: post.uniqueViewCount, views: 0, readers: new Set() });
+    }
+  });
+  views.forEach(row => {
+    const day = days.get(analyticsDateCell_(row[2]));
+    const id = String(row[4]);
+    if (!day || (postFilter && id !== postFilter) || (tagFilter && analyticsTags_(row[6]).indexOf(tagFilter) < 0)) return;
+    const user = String(row[3]);
+    day.views++;
+    day.readers.add(user);
+    allReaders.add(user);
+    // A historical tag can differ from the article's current tags.
+    if (!ranking.has(id)) {
+      const post = catalog.get(id);
+      ranking.set(id, { id: id, title: post.title, publishedDate: post.publishedDate, totalViews: post.totalViews, uniqueViewCount: post.uniqueViewCount, views: 0, readers: new Set() });
+    }
+    ranking.get(id).views++;
+    ranking.get(id).readers.add(user);
+  });
+  const buckets = new Map();
+  let totalViews = 0, rateSum = 0, rateDays = 0;
+  const daily = Array.from(days.values()).map(day => {
+    const rate = day.eligibleMembers > 0 ? day.users.size / day.eligibleMembers * 100 : null;
+    totalViews += day.views;
+    if (rate !== null) { rateSum += rate; rateDays++; }
+    const key = analyticsBucket_(day.date, granularity);
+    if (!buckets.has(key)) buckets.set(key, { date: key, start: day.date, end: day.date, users: new Set(), readers: new Set(), views: 0, rateSum: 0, rateDays: 0, registeredMembers: null });
+    const bucket = buckets.get(key);
+    bucket.end = day.date;
+    day.users.forEach(id => bucket.users.add(id));
+    day.readers.forEach(id => bucket.readers.add(id));
+    bucket.views += day.views;
+    if (rate !== null) { bucket.rateSum += rate; bucket.rateDays++; }
+    if (day.registeredMembers !== null) bucket.registeredMembers = day.registeredMembers;
+    return { date: day.date, users: day.users.size, views: day.views, readers: day.readers.size, eligibleMembers: day.eligibleMembers, registeredMembers: day.registeredMembers, rate: rate };
+  });
+  return {
+    timezone: ANALYTICS.TZ, startedOn: startedOn, today: today, start: start, end: end, requestedStart: requestedStart, requestedEnd: requestedEnd, granularity: granularity,
+    generatedAt: new Date().toISOString(),
+    articleMetricsVersion: 2,
+    summary: { users: allUsers.size, views: totalViews, readers: allReaders.size, averageDailyRate: rateDays ? rateSum / rateDays : null, registeredMembers: counts.registered, eligibleMembers: counts.eligible, goal: 100 },
+    daily: daily,
+    series: Array.from(buckets.values()).map(b => ({ date: b.date, start: b.start, end: b.end, users: b.users.size, readers: b.readers.size, views: b.views, rate: b.rateDays ? b.rateSum / b.rateDays : null, registeredMembers: b.registeredMembers })),
+    articles: Array.from(ranking.values()).map(p => ({ id: p.id, title: p.title, publishedDate: p.publishedDate, totalViews: p.totalViews, uniqueViewCount: p.uniqueViewCount, views: p.views, readers: p.readers.size })).sort((a, b) => (b.totalViews == null ? -1 : b.totalViews) - (a.totalViews == null ? -1 : a.totalViews) || b.views - a.views || a.title.localeCompare(b.title, "ja")),
+    filters: { posts: Array.from(catalog.values()).map(p => ({ id: p.id, title: p.title })), tags: Array.from(tagOptions).sort() },
+    missingMemberDays: daily.filter(d => d.eligibleMembers === null).length,
+  };
 }
