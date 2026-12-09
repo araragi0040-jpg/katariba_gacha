@@ -1357,6 +1357,34 @@
       background: linear-gradient(135deg, #111827 0%, #334155 100%);
     }
 
+  
+    /* シリーズは折り返さず横スクロール。通常の画面切替タブは維持。 */
+    body.is-gacha-page .nav-tabs.series-tabs {
+      display: flex;
+      flex-wrap: nowrap;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+      box-sizing: border-box;
+      overflow-x: auto;
+      overflow-y: hidden;
+      overscroll-behavior-x: contain;
+      scroll-snap-type: x proximity;
+      scrollbar-width: thin;
+      scrollbar-color: #94a3b8 transparent;
+      padding: 6px 6px 10px;
+      gap: 8px;
+    }
+    body.is-gacha-page .series-tabs .series-choice {
+      flex: 0 0 112px;
+      min-height: 44px;
+      white-space: nowrap;
+      scroll-snap-align: start;
+    }
+    .series-choice:focus-visible {
+      outline: 2px solid #2563eb;
+      outline-offset: -2px;
+    }
   </style>
 </head>
 <body class="is-gacha-page">
@@ -1376,9 +1404,10 @@
       <button class="nav-btn" data-page="collectionPage">コレクション</button>
     </div>
 
-    <div class="nav-tabs" aria-label="ガチャの弾を選択">
+    <div class="nav-tabs series-tabs" role="group" aria-label="ガチャの弾を選択（横にスクロールできます）">
       <button class="nav-btn series-choice active" data-series="S1" type="button" aria-pressed="true">第1弾</button>
       <button class="nav-btn series-choice" data-series="S2" type="button" aria-pressed="false">第2弾</button>
+      <button class="nav-btn series-choice" data-series="S3" type="button" aria-pressed="false">第3弾</button>
     </div>
     <p id="seriesNotice" class="exchange-note" role="status"></p>
     <div id="gachaPage" class="page active">
@@ -1756,8 +1785,9 @@
         .sort((a, b) => a.sortOrder - b.sortOrder);
     }
 
-    function getSeriesExFigure(seriesId) {
-      return FIGURES.find(figure => figure.isActive !== false && figure.seriesId === seriesId && figure.isEx) || null;
+    function getSeriesExFigures(seriesId) {
+      return FIGURES.filter(figure => figure.isActive !== false && figure.seriesId === seriesId && figure.isEx)
+        .sort((a, b) => a.sortOrder - b.sortOrder);
     }
 
     function getSeriesIds() {
@@ -1877,7 +1907,9 @@
       if (!figure) return;
 
       // 交換確定前は中身が分からないよう、確認表示は番号だけにする。
-      const label = `${getSeriesLabel(figure.seriesId)} ${getFigureNo(figure)}`;
+      const exOptions = figure.isEx ? getSeriesExFigures(figure.seriesId) : [];
+      const variant = exOptions.length > 1 ? `（${exOptions.findIndex(item => String(item.id) === String(figure.id)) + 1}）` : '';
+      const label = `${getSeriesLabel(figure.seriesId)} ${getFigureNo(figure)}${variant}`;
       let pointAllocation;
       if (figure.isEx) {
         pointAllocation = {};
@@ -2100,6 +2132,7 @@
     document.querySelectorAll('[data-series]').forEach(button => button.addEventListener('click', () => {
       if (spinning || exchangeProcessing) return;
       selectedSeriesId = button.dataset.series;
+      button.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
       renderTab(); updateSeriesControls();
     }));
 
@@ -2129,7 +2162,7 @@
       const seriesHtml = [selectedSeriesId].map(seriesId => {
         const seriesLabel = getSeriesLabel(seriesId);
         const normalFigures = getNormalSeriesFigures(seriesId);
-        const exFigure = getSeriesExFigure(seriesId);
+        const exFigures = getSeriesExFigures(seriesId);
         const balance = Number(exchangePoints[seriesId] || 0);
         const serverStatus = seriesStatus[seriesId] || {};
         const ownedNormal = Number(serverStatus.ownedNormal ?? normalFigures.filter(f => Number(inventory[f.id] || 0) > 0).length);
@@ -2181,8 +2214,7 @@
             </div>`;
         }).join('');
 
-        let exHtml = '';
-        if (exFigure) {
+        const exHtml = exFigures.map((exFigure, exIndex) => {
           const exOwned = Number(inventory[exFigure.id] || 0) > 0;
           const exBalance = Object.values(exchangePoints).reduce((sum, value) => sum + Number(value || 0), 0);
           const shortage = Math.max(0, Number(exFigure.exchangeCost || 50) - exBalance);
@@ -2198,17 +2230,17 @@
                 <button class="exchange-btn" type="button" data-exchange-figure="${exFigure.id}" ${!unlocked || exBalance < exFigure.exchangeCost || exchangeProcessing ? 'disabled' : ''}>${unlocked ? `${exFigure.exchangeCost}ptでEX交換` : '未解放'}</button>
                 <div class="exchange-note">${unlocked ? (shortage > 0 ? `あと${shortage}pt必要` : '交換できます') : '通常フィギュアをすべて集めると解放'}</div>
               </div>`;
-          exHtml = `
+          return `
             <div class="item item--ex${exOwned ? '' : ' item--exchange'}">
               <img class="${exOwned ? 'thumb thumb--preview' : 'thumb locked'}" src="${exOwned ? assetUrl(exFigure.image) : 'https://placehold.co/120x120?text=EX'}" alt="${exOwned ? exFigure.name : 'EX'}" ${exOwned ? 'data-image-preview="1" role="button" tabindex="0"' : ''} onerror="this.src='https://placehold.co/120x120?text=EX'">
               <div class="item-main">
-                <div class="item-row"><div><strong>${getFigureNo(exFigure)}</strong></div><span class="badge EX" style="margin-top:0;">EX</span></div>
-                <div class="item-name">${exOwned ? exFigure.name : `${seriesLabel}EX`}</div>
+                <div class="item-row"><div><strong>${getFigureNo(exFigure)}${exFigures.length > 1 ? `（${exIndex + 1}）` : ''}</strong></div><span class="badge EX" style="margin-top:0;">EX</span></div>
+                <div class="item-name">${exOwned ? exFigure.name : `${seriesLabel}EX${exFigures.length > 1 ? `（${exIndex + 1}）` : ''}`}</div>
                 ${exStatusHtml}
               </div>
               ${exAction}
             </div>`;
-        }
+        }).join('');
 
         return `<section class="series-block"><div class="series-block__title">${seriesLabel}</div>${summary}<div class="list">${normalHtml}${exHtml}</div></section>`;
       }).join('');
@@ -2422,7 +2454,7 @@
       try {
         const url = new URL(raw, window.location.href);
         const allowedOrigins = [
-          'https://araragi0040-jpg.github.io/community-news-pwa/',
+          'https://araragi0040-jpg.github.io/community-news-pwa/demo/',
           window.location.origin
         ];
         if (allowedOrigins.includes(url.origin)) return url.toString();
@@ -2506,4 +2538,3 @@
   </script>
 </body>
 </html>
-
